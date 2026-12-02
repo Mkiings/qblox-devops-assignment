@@ -1,0 +1,61 @@
+# q_high_level (public) - same four steps as q_low_level.
+# In practice the shared jobs would live in one CI template used by both packages.
+
+stages: [check, build, hil, release]
+
+default:
+  image: python:3.12
+
+.release_tag: &release_tag
+  if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+unit-tests:
+  stage: check
+  script:
+    - pip install -e ".[test]"       # depends on q_low_level>=1.4,<2 (a range, not a pin)
+    - pytest tests/unit --junitxml=unit-report.xml   # q_low_level is mocked
+  artifacts:
+    reports:
+      junit: unit-report.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - *release_tag
+
+build:
+  stage: build
+  script:
+    - pip install build && python -m build
+  artifacts:
+    paths: [dist/]
+  rules:
+    - *release_tag
+
+hil-end-to-end:
+  stage: hil
+  tags: [hil-rig]
+  resource_group: hil-rig
+  needs:
+    - job: build
+      optional: true
+  script:
+    - ./scripts/rig_health_check.sh
+    - pip install dist/*.whl || pip install -e .
+    - pytest tests/e2e --junitxml=e2e-report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: e2e-report.xml
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+    - if: '$CI_PIPELINE_SOURCE == "pipeline"'   # triggered by a q_low_level release
+
+publish:
+  stage: release
+  needs: [build, hil-end-to-end]
+  script:
+    - pip install twine && twine upload dist/*
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: "q_high_level $CI_COMMIT_TAG. Pipeline $CI_PIPELINE_URL. HIL end-to-end passed."
+  rules:
+    - *release_tag

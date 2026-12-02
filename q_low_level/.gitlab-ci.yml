@@ -1,0 +1,100 @@
+# q_low_level (public) - Python package that talks to the firmware.
+
+stages: [check, build, hil, release, downstream]
+
+default:
+  image: python:3.12
+
+.release_tag: &release_tag
+  if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# 1. Merge request: unit tests with mocked hardware. Safe for forks.
+unit-tests:
+  stage: check
+  script:
+    - pip install -e ".[test]"
+    - ruff check .
+    - pytest tests/unit --junitxml=unit-report.xml
+  artifacts:
+    reports:
+      junit: unit-report.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - *release_tag
+
+# 2. Build once: the version comes from the Git tag (setuptools-scm).
+build:
+  stage: build
+  script:
+    - pip install build
+    - python -m build
+  artifacts:
+    paths: [dist/]
+  rules:
+    - *release_tag
+
+# 3. HIL against every supported firmware version.
+#    Runs only in protected pipelines, so forks never get firmware or rig access.
+hil:
+  stage: hil
+  tags: [hil-rig]
+  resource_group: hil-rig
+  needs: [build]
+  parallel:
+    matrix:
+      - FIRMWARE_VERSION: ["v2.3.0", "v3.0.0"]   # same list as supported_firmware.py
+  script:
+    - ./scripts/rig_health_check.sh
+    - ./scripts/download_firmware.sh "$FIRMWARE_VERSION"   # uses FIRMWARE_READ_TOKEN, a masked protected variable
+    - ./scripts/flash.sh firmware.bin
+    - pip install dist/*.whl
+    - pytest tests/hil --junitxml=hil-report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: hil-report.xml
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+
+# Triggered by a firmware release: test the current main against the new firmware.
+# FIRMWARE_VERSION is passed in by the q_firmware trigger job.
+hil-new-firmware:
+  stage: hil
+  tags: [hil-rig]
+  resource_group: hil-rig
+  script:
+    - ./scripts/rig_health_check.sh
+    - ./scripts/download_firmware.sh "$FIRMWARE_VERSION"
+    - ./scripts/flash.sh firmware.bin
+    - pip install -e .
+    - pytest tests/hil --junitxml=hil-report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: hil-report.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "pipeline" && $FIRMWARE_VERSION'
+
+# 4. Release: publish to PyPI only after HIL passed.
+publish:
+  stage: release
+  needs: [build, hil]
+  script:
+    - pip install twine
+    - twine upload dist/*           # TWINE_USERNAME=__token__, TWINE_PASSWORD is a masked protected variable
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: "q_low_level $CI_COMMIT_TAG. Pipeline $CI_PIPELINE_URL. HIL passed on the supported firmware versions."
+  rules:
+    - *release_tag
+
+trigger-high-level:
+  stage: downstream
+  needs: [publish]
+  variables:
+    LOW_LEVEL_VERSION: $CI_COMMIT_TAG
+  trigger:
+    project: qblox/q_high_level
+    branch: main
+  rules:
+    - *release_tag
